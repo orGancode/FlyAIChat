@@ -22,11 +22,18 @@ import {
   BotIcon,
 } from "../components/icons";
 
-import { Message } from "@/types";
+import { ChatSession, Message } from "@/types";
 import { ThemeSwitch } from "@/components/theme-switch";
 
 export default function ChatPage() {
   const [messages, setMessages] = useState<Message[]>([]);
+  const [currentChat, setCurrentChat] = useState<any>(null);
+  const controller = useRef<AbortController>(new AbortController());
+  const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(
+    null,
+  );
+  const histories: Array<ChatSession> = JSON.parse(localStorage['chat_history'] || '[]'); // [{date: '', messages: []}]
+
   const [input, setInput] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -79,25 +86,155 @@ export default function ChatPage() {
     setError(null);
 
     try {
-      //   const stream = geminiService.sendMessageStream(
-      //     userMessage.text,
-      //     currentHistory,
-      //   );
-      //   let accumulatedText = "";
-      //   for await (const chunk of stream) {
-      //     if (stopGeneratingRef.current) {
-      //       break;
-      //     }
-      //     accumulatedText += chunk;
-      //     setMessages((prev) => {
-      //       const newMessages = [...prev];
-      //       const lastMsg = newMessages[newMessages.length - 1];
-      //       if (lastMsg.role === "model") {
-      //         lastMsg.text = accumulatedText;
-      //       }
-      //       return newMessages;
-      //     });
-      //   }
+      const signal = controller.current.signal;
+      // 如果有pdf文件，使用chat/rag接口
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: input }),
+        signal: signal,
+      });
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      // 创建或从历史中取一个历史记录
+      const _currentChat = currentChat || {
+        date: new Date().toLocaleString(),
+        title: input,
+        messages: [...messages, userMessage],
+      };
+
+      if (!currentChat) {
+        setCurrentChat(_currentChat);
+      }
+      if (!response.body) {
+        throw new Error("ReadableStream not supported in this browser.");
+      }
+      const reader = response.body.getReader();
+
+      if (reader) {
+        readerRef.current = reader;
+      }
+      const decoder = new TextDecoder();
+      let botResponse = "";
+      let hasError = false;
+      let tokenInfo: Message["tokenInfo"] | undefined = undefined;
+
+      while (true) {
+        const { done, value } = await reader.read();
+
+        if (done) {
+          // 更新会话记录并到localstorage
+          const newChat = {
+            date: _currentChat.date,
+            title: _currentChat.title,
+            messages: [
+              ..._currentChat.messages,
+              {
+                role: "assistant",
+                text: botResponse,
+                error: hasError,
+                tokenInfo,
+                timestamp: Date.now(),
+              },
+            ],
+          };
+          const oldIndex = histories.findIndex(
+            (chat) => chat.date === _currentChat.date,
+          );
+          const newHistories =
+            oldIndex !== -1
+              ? [
+                  newChat,
+                  ...histories.slice(0, oldIndex),
+                  ...histories.slice(oldIndex + 1),
+                ]
+              : [newChat, ...histories];
+
+          localStorage["chat_history"] = JSON.stringify(newHistories);
+          break;
+        }
+
+        const chunk = decoder.decode(value, { stream: true });
+
+        if (chunk.includes("[Sources:")) {
+          const start = chunk.indexOf("[Sources:") + 9;
+          const jsonStr = chunk.slice(start, -1); // 去掉末尾 ]
+
+          try {
+            const sources = JSON.parse(jsonStr);
+
+            setMessages((prev) => {
+              const newMessages = [...prev];
+              const last = newMessages.length - 1;
+
+              newMessages[last] = {
+                ...newMessages[last],
+                text: botResponse.replace(/Sources:.*/, ""), // 移除标记
+                // sources: sources,
+              };
+
+              return newMessages;
+            });
+          } catch (e) {
+            console.error("解析 sources 失败", e);
+          }
+          continue;
+        }
+
+        // 尝试解析是否为错误 JSON
+        if (
+          !hasError &&
+          chunk.trim().startsWith("{") &&
+          chunk.includes('"error"')
+        ) {
+          if (chunk.includes("[Token Usage:")) {
+            const match = chunk.match(/Token Usage: (\d+) \+ (\d+) = (\d+)/);
+
+            if (match) {
+              const [, prompt, completion, total] = match;
+
+              tokenInfo = {
+                prompt: parseInt(prompt),
+                completion: parseInt(completion),
+                total: parseInt(total),
+              };
+              // 不把 token info 显示在主回复中
+              continue;
+            }
+          }
+          try {
+            const errorObj = JSON.parse(chunk);
+
+            if (errorObj.error) {
+              botResponse = `❌ ${errorObj.error}`;
+              hasError = true;
+            }
+          } catch {
+            // 不是有效 JSON，当作普通文本
+            botResponse += chunk;
+          }
+        } else {
+          if (!hasError) botResponse += chunk;
+        }
+
+        // 更新最后一条 AI 消息
+        setMessages((prev) => {
+          const newMessages = [...prev];
+          const last = newMessages.length - 1;
+
+          newMessages[last] = {
+            ...newMessages[last],
+            text: botResponse,
+            error: hasError,
+            tokenInfo,
+            timestamp: Date.now(),
+          };
+
+          return newMessages;
+        });
+      }
     } catch (err: any) {
       setError(err?.message || "Something went wrong. Please try again.");
       console.error(err);
@@ -110,12 +247,15 @@ export default function ChatPage() {
   const handleStop = () => {
     stopGeneratingRef.current = true;
     setIsGenerating(false);
+    readerRef.current?.cancel(); // 取消读取流
+    controller.current.abort(); // 中止 fetch 请求
   };
 
   const handleClear = () => {
     if (window.confirm("Are you sure you want to clear this conversation?")) {
       setMessages([]);
       setError(null);
+      setCurrentChat(null);
     }
   };
 
@@ -124,6 +264,11 @@ export default function ChatPage() {
       e.preventDefault();
       handleSend();
     }
+  };
+
+  const switchSession = (chat: ChatSession) => {
+    setCurrentChat(chat);
+    setMessages(chat.messages);
   };
 
   return (
@@ -154,11 +299,19 @@ export default function ChatPage() {
             Recent History
           </div>
           <div className="space-y-1">
-            {messages.length > 0 && (
-              <div className="px-3 py-3 rounded-xl bg-content2 border border-divider text-sm truncate cursor-default">
-                {messages[0].text.substring(0, 40)}...
-              </div>
-            )}
+            {histories.length > 0 &&
+              histories.map((history) => (
+                <div
+                  key={history.date}
+                  className="px-3 py-3 rounded-xl bg-content2 border border-divider text-sm truncate cursor-default"
+                  role="button"
+                  tabIndex={-1}
+                  onClick={() => switchSession(history)}
+                  onKeyUp={() => {}}
+                >
+                  {history.title}
+                </div>
+              ))}
             {messages.length === 0 && (
               <div className="px-3 py-8 text-center text-xs text-default-400 italic">
                 No recent messages
@@ -254,7 +407,7 @@ export default function ChatPage() {
           ) : (
             <div className="max-w-4xl mx-auto w-full">
               {messages.map((msg) => (
-                <ChatMessage key={msg.id} message={msg} />
+                <ChatMessage key={msg.id || msg.timestamp} message={msg} />
               ))}
               {error && (
                 <Card className="bg-danger-50 border-danger-200 border mt-4">
