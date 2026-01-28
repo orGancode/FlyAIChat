@@ -13,6 +13,10 @@ export const siteConfig = {
       href: "/docs",
     },
     {
+      label: "Chat",
+      href: "/chat",
+    },
+    {
       label: "Pricing",
       href: "/pricing",
     },
