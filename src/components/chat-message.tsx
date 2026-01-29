@@ -38,7 +38,7 @@ const ChatMessage: React.FC<ChatMessageProps> = ({ message }) => {
             className={`px-4 py-2.5 rounded-2xl whitespace-pre-wrap text-sm leading-relaxed ${
               isUser
                 ? "bg-blue-600 text-white rounded-tr-none"
-                : "bg-zinc-900 border border-zinc-800 text-zinc-200 rounded-tl-none shadow-sm"
+                : "bg-zinc-300 border border-zinc-800 text-zinc-200 rounded-tl-none shadow-sm"
             }`}
           >
             {message.text ? (
